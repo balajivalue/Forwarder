@@ -10,7 +10,6 @@ from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityTextUrl, KeyboardButtonUrl
 
 URL_REGEX = re.compile(r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|bitli|spoo|ekaro|cutt|bit)\.[a-z]{2,}/)\S+", re.IGNORECASE)
 ASIN_REGEX = re.compile(r"(?:amazon\.in|amzn\.in)/(?:[^?\s]+/)?(?:dp|gp/product|gp/aw/d|product-reviews)/([A-Z0-9]{10})", re.IGNORECASE)
@@ -66,14 +65,15 @@ def attach_hidden_links(message, cleaned: str) -> str:
         return cleaned
     extra_urls = []
     for ent in getattr(message, "entities", None) or []:
-        if isinstance(ent, MessageEntityTextUrl) and ent.url:
-            extra_urls.append(ent.url.strip())
+        url = getattr(ent, "url", None)
+        if isinstance(url, str) and url.strip():
+            extra_urls.append(url.strip())
     markup = getattr(message, "reply_markup", None)
-    if markup and hasattr(markup, "rows"):
-        for row in markup.rows:
-            for btn in getattr(row, "buttons", None) or []:
-                if isinstance(btn, KeyboardButtonUrl) and btn.url:
-                    extra_urls.append(btn.url.strip())
+    for row in getattr(markup, "rows", None) or []:
+        for btn in getattr(row, "buttons", None) or []:
+            url = getattr(btn, "url", None)
+            if isinstance(url, str) and url.strip():
+                extra_urls.append(url.strip())
     for u in extra_urls:
         if not is_competitor_tg(u) and u not in cleaned:
             cleaned = f"{cleaned}\n{u}".strip()
