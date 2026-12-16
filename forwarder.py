@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import re
 import sys
@@ -7,11 +8,14 @@ import time
 import traceback
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from aiohttp import web
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
-URL_REGEX = re.compile(r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|bitli|spoo|ekaro|cutt|bit)\.[a-z]{2,}/)\S+", re.IGNORECASE)
+URL_REGEX = re.compile(
+    r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
+    re.IGNORECASE,
+)
 ASIN_REGEX = re.compile(r"(?:amazon\.in|amzn\.in)/(?:[^?\s]+/)?(?:dp|gp/product|gp/aw/d|product-reviews)/([A-Z0-9]{10})", re.IGNORECASE)
 COMPETITOR_TG_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
 MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
@@ -32,6 +36,7 @@ RAW_SECRET = os.environ.get("WEBHOOK_SECRET", "myaffiliatebot2026").strip()
 WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot2026"
 
 SEEN_KEYS = {}
+LAST_MSG_IDS = {}
 
 
 def parse_raw_sources(raw: str):
@@ -139,26 +144,60 @@ async def forward_deal(client, ek_entity, raw_text: str, source_tag: str, messag
         return f"error:{e}"
 
 
+def pick_text_field(mapping) -> str:
+    for key in ("text", "msg", "message", "notification", "body"):
+        val = mapping.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
 async def extract_webhook_params(request: web.Request):
     secret = request.query.get("secret", "").strip() or request.headers.get("X-Webhook-Secret", "").strip()
-    text = request.query.get("text", "").strip()
+    text = pick_text_field(request.query)
     if request.method == "POST":
-        if "json" in (request.content_type or ""):
-            try:
-                data = await request.json()
-                if isinstance(data, dict):
-                    secret = secret or str(data.get("secret") or "").strip()
-                    text = text or str(data.get("text") or "").strip()
-            except Exception:
-                pass
-        else:
+        ctype = (request.content_type or "").lower()
+        if "form" in ctype:
             try:
                 data = await request.post()
                 secret = secret or str(data.get("secret") or "").strip()
-                text = text or str(data.get("text") or "").strip()
+                text = text or pick_text_field(data)
+            except Exception:
+                pass
+        if not text:
+            try:
+                raw_body = (await request.text()).strip()
+                if raw_body.startswith("{"):
+                    try:
+                        data = json.loads(raw_body)
+                        if isinstance(data, dict):
+                            secret = secret or str(data.get("secret") or "").strip()
+                            text = pick_text_field(data)
+                    except Exception:
+                        text = raw_body
+                elif raw_body:
+                    text = raw_body
             except Exception:
                 pass
     return secret, text
+
+
+async def poll_channels(client, ek_entity, resolved_sources):
+    while True:
+        await asyncio.sleep(20)
+        for ent in resolved_sources:
+            try:
+                last_id = LAST_MSG_IDS.get(ent.id, 0)
+                msgs = await client.get_messages(ent, limit=5)
+                for msg in reversed(msgs or []):
+                    if msg.id > last_id:
+                        LAST_MSG_IDS[ent.id] = max(LAST_MSG_IDS.get(ent.id, 0), msg.id)
+                        print(f"[TG POLL] Post {msg.id} in {getattr(ent, 'title', ent.id)}", flush=True)
+                        await forward_deal(client, ek_entity, msg.raw_text or "", "TELEGRAM", msg)
+            except FloodWaitError as fw:
+                await asyncio.sleep(fw.seconds + 1)
+            except Exception as e:
+                print(f"[POLL WARN] {getattr(ent, 'title', ent.id)}: {e}", flush=True)
 
 
 async def main():
@@ -184,23 +223,33 @@ async def main():
             ent = await client.get_entity(int(f"-100{src}")) if (isinstance(src, int) and src > 0) else None
         if ent:
             resolved_sources.append(ent)
-            print(f"[READY] Watching Telegram: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
+            latest = await client.get_messages(ent, limit=1)
+            LAST_MSG_IDS[ent.id] = latest[0].id if latest else 0
+            print(f"[READY] Watching: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
         else:
             print(f"[WARN] Could not resolve {src}", flush=True)
 
     if resolved_sources:
         @client.on(events.NewMessage(chats=resolved_sources))
+        @client.on(events.MessageEdited(chats=resolved_sources))
         async def on_tg_deal(event):
+            if event.chat_id and event.message:
+                raw_id, _ = utils.resolve_id(event.chat_id)
+                LAST_MSG_IDS[raw_id] = max(LAST_MSG_IDS.get(raw_id, 0), event.message.id)
             chat = await event.get_chat()
             print(f"[TG EVENT] From {getattr(chat, 'title', event.chat_id)}", flush=True)
             await forward_deal(client, ek_entity, event.raw_text or "", "TELEGRAM", event.message)
+
+        asyncio.create_task(poll_channels(client, ek_entity, resolved_sources))
 
     async def handle_health(request):
         return web.Response(text="OK", status=200)
 
     async def handle_whatsapp(request):
         secret, raw_text = await extract_webhook_params(request)
+        print(f"[WA HIT] method={request.method} text_len={len(raw_text)}", flush=True)
         if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+            print("[WA REJECT] Invalid secret.", flush=True)
             return web.json_response({"ok": False, "error": "Invalid secret"}, status=403)
         if not raw_text:
             return web.json_response({"ok": False, "error": "Missing text"}, status=400)
