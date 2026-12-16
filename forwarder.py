@@ -5,14 +5,18 @@ import re
 import sys
 import time
 import traceback
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
+from telethon.tl.types import MessageEntityTextUrl, KeyboardButtonUrl
 
-URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+URL_REGEX = re.compile(r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|bitli|spoo|ekaro|cutt|bit)\.[a-z]{2,}/)\S+", re.IGNORECASE)
+ASIN_REGEX = re.compile(r"(?:amazon\.in|amzn\.in)/(?:[^?\s]+/)?(?:dp|gp/product|gp/aw/d|product-reviews)/([A-Z0-9]{10})", re.IGNORECASE)
 COMPETITOR_TG_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
 MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
 ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
+KEEP_QUERY_KEYS = {"pid", "id", "sku", "productid", "itemid", "v"}
 EMPTY_PROMO_REGEX = re.compile(
     r"(?im)^[\s👉👇🔗📢✅🔥💥•\-|:;]*"
     r"(?:join(?:\s+us|\s+now|\s+here|\s+channel)?|follow(?:\s+us)?|subscribe|channel|telegram|via|credit|shared\s+by)"
@@ -22,10 +26,10 @@ EMPTY_PROMO_REGEX = re.compile(
 API_ID = int(os.environ.get("API_ID", "0").strip() or "0")
 API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
-EARNKARO_BOT = os.environ.get("EARNKARO_BOT", "EarnKaro_bot").strip().lstrip("@")
+EARNKARO_BOT = os.environ.get("EARNKARO_BOT", "ekconverter1bot").strip().lstrip("@")
+DEDUP_TTL = int(float(os.environ.get("DEDUP_HOURS", "6").strip() or "6") * 3600)
 
-SEEN_DEALS = {}
-DEDUP_TTL = 1800
+SEEN_KEYS = {}
 
 
 def parse_raw_sources(raw: str):
@@ -42,22 +46,66 @@ def parse_raw_sources(raw: str):
     return items
 
 
+def is_competitor_tg(url: str) -> bool:
+    low = url.lower()
+    return ("t.me/" in low or "telegram.me/" in low) and "balajivaluezone" not in low
+
+
 def clean_text(text: str) -> str:
-    text = COMPETITOR_TG_REGEX.sub(lambda m: m.group(0) if "balajivaluezone" in m.group(0).lower() else "", text)
+    text = COMPETITOR_TG_REGEX.sub(lambda m: "" if is_competitor_tg(m.group(0)) else m.group(0), text)
     text = MENTION_REGEX.sub(lambda m: f"@{m.group(1)}" if m.group(1).lower() in ALLOWED_HANDLES else "", text)
     text = EMPTY_PROMO_REGEX.sub("", text)
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip()
 
 
-def is_duplicate(text: str) -> bool:
+def attach_hidden_links(message, cleaned: str) -> str:
+    extra_urls = []
+    for ent in getattr(message, "entities", None) or []:
+        if isinstance(ent, MessageEntityTextUrl) and ent.url:
+            extra_urls.append(ent.url.strip())
+    markup = getattr(message, "reply_markup", None)
+    if markup and hasattr(markup, "rows"):
+        for row in markup.rows:
+            for btn in getattr(row, "buttons", None) or []:
+                if isinstance(btn, KeyboardButtonUrl) and btn.url:
+                    extra_urls.append(btn.url.strip())
+    for u in extra_urls:
+        if not is_competitor_tg(u) and u not in cleaned:
+            cleaned = f"{cleaned}\n{u}".strip()
+    return cleaned
+
+
+def extract_dedup_keys(cleaned: str) -> list:
+    keys = []
+    for raw_url in URL_REGEX.findall(cleaned):
+        u = raw_url.rstrip(".,;:!?)\"'")
+        asin_match = ASIN_REGEX.search(u)
+        if asin_match:
+            keys.append(f"asin:{asin_match.group(1).upper()}")
+            continue
+        parsed = urlparse(u if u.startswith("http") else f"https://{u}")
+        host = parsed.netloc.lower().removeprefix("www.")
+        qs = parse_qs(parsed.query)
+        if "flipkart.com" in host and "pid" in qs and qs["pid"]:
+            keys.append(f"fkpid:{qs['pid'][0].upper()}")
+            continue
+        kept_qs = urlencode(sorted((k.lower(), v[0]) for k, v in qs.items() if k.lower() in KEEP_QUERY_KEYS and v))
+        keys.append(f"url:{urlunparse(('', host, parsed.path.rstrip('/'), '', kept_qs, ''))}")
+    if not keys:
+        keys.append("txt:" + hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16])
+    return keys
+
+
+def find_duplicate_key(keys: list):
     now = time.time()
-    for k in [k for k, ts in SEEN_DEALS.items() if now - ts > DEDUP_TTL]:
-        SEEN_DEALS.pop(k, None)
-    digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
-    if digest in SEEN_DEALS:
-        return True
-    SEEN_DEALS[digest] = now
-    return False
+    for k in [k for k, ts in SEEN_KEYS.items() if now - ts > DEDUP_TTL]:
+        SEEN_KEYS.pop(k, None)
+    for k in keys:
+        if k in SEEN_KEYS:
+            return k
+    for k in keys:
+        SEEN_KEYS[k] = now
+    return None
 
 
 async def start_health_server(port: int):
@@ -95,30 +143,37 @@ async def main():
 
     me = await client.get_me()
     await client.get_dialogs()
-
     ek_entity = await client.get_entity(EARNKARO_BOT)
+
     resolved_sources = []
     for src in raw_sources:
         try:
             ent = await client.get_entity(src)
+        except Exception:
+            ent = await client.get_entity(int(f"-100{src}")) if (isinstance(src, int) and src > 0) else None
+        if ent:
             resolved_sources.append(ent)
             print(f"[READY] Watching: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
-        except Exception as e:
-            print(f"[WARN] Could not resolve {src}: {e}", flush=True)
+        else:
+            print(f"[WARN] Could not resolve {src}", flush=True)
 
     if not resolved_sources:
         print("ERROR: No SOURCE_CHATS resolved.", flush=True)
         sys.exit(1)
 
-    print(f"Logged in as {me.first_name} ({me.id}) -> forwarding to @{EARNKARO_BOT}", flush=True)
+    print(f"Logged in as {me.first_name} ({me.id}) -> @{EARNKARO_BOT} | Dedup window: {DEDUP_TTL // 3600}h", flush=True)
 
     @client.on(events.NewMessage(chats=resolved_sources))
     async def on_source_deal(event):
-        cleaned = clean_text(event.raw_text or "")
+        chat = await event.get_chat()
+        print(f"[EVENT] From {getattr(chat, 'title', event.chat_id)}", flush=True)
+        cleaned = attach_hidden_links(event.message, clean_text(event.raw_text or ""))
         if not cleaned or not URL_REGEX.search(cleaned):
+            print("[SKIP] No deal URL found.", flush=True)
             return
-        if is_duplicate(cleaned):
-            print("[SKIP] Duplicate deal.", flush=True)
+        dup_key = find_duplicate_key(extract_dedup_keys(cleaned))
+        if dup_key:
+            print(f"[SKIP] Duplicate deal ({dup_key})", flush=True)
             return
 
         try:
