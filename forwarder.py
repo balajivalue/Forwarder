@@ -10,7 +10,7 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
-URL_REGEX = re.compile(r"https?://\S+")
+URL_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
 COMPETITOR_TG_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
 MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
 ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
@@ -34,7 +34,7 @@ DEDUP_TTL = 1800
 PENDING_PHOTOS = deque(maxlen=25)
 
 
-def parse_sources(raw: str):
+def parse_raw_sources(raw: str):
     items = []
     for part in raw.split(","):
         part = part.strip()
@@ -46,9 +46,6 @@ def parse_sources(raw: str):
             part = re.sub(r"^(https?://)?(www\.)?t\.me/", "", part, flags=re.IGNORECASE).strip("/")
             items.append(part if part.startswith("@") else f"@{part}")
     return items
-
-
-SOURCE_CHATS = parse_sources(os.environ.get("SOURCE_CHATS", ""))
 
 
 def clean_text(text: str) -> str:
@@ -90,20 +87,45 @@ async def main():
     if not API_ID or not API_HASH or not SESSION_STRING:
         print("ERROR: API_ID, API_HASH, or SESSION_STRING missing.", flush=True)
         sys.exit(1)
-    if not SOURCE_CHATS:
+
+    raw_sources = parse_raw_sources(os.environ.get("SOURCE_CHATS", ""))
+    if not raw_sources:
         print("ERROR: SOURCE_CHATS is empty.", flush=True)
         sys.exit(1)
 
     client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    await client.start()
-    me = await client.get_me()
-    print(f"Logged in as {me.first_name} ({me.id}) | Watching {len(SOURCE_CHATS)} source(s) -> @{EARNKARO_BOT} -> {DEST_CHANNEL}", flush=True)
+    await client.connect()
+    if not await client.is_user_authorized():
+        print("ERROR: SESSION_STRING is invalid or revoked. Generate a fresh 353-char string.", flush=True)
+        sys.exit(1)
 
-    @client.on(events.NewMessage(chats=SOURCE_CHATS))
+    me = await client.get_me()
+    await client.get_dialogs()
+
+    ek_entity = await client.get_entity(EARNKARO_BOT)
+    dest_entity = await client.get_entity(DEST_CHANNEL)
+
+    resolved_sources = []
+    for src in raw_sources:
+        try:
+            ent = await client.get_entity(src)
+            resolved_sources.append(ent)
+            print(f"[READY] Watching source: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
+        except Exception as e:
+            print(f"[WARN] Could not resolve source {src}: {e}", flush=True)
+
+    if not resolved_sources:
+        print("ERROR: None of the SOURCE_CHATS could be resolved. Ensure the spare account joined them.", flush=True)
+        sys.exit(1)
+
+    print(f"Logged in as {me.first_name} ({me.id}) -> @{EARNKARO_BOT} ({ek_entity.id}) -> {DEST_CHANNEL}", flush=True)
+
+    @client.on(events.NewMessage(chats=resolved_sources))
     async def on_source_deal(event):
         raw = event.raw_text or ""
         cleaned = clean_text(raw)
         if not cleaned or not URL_REGEX.search(cleaned):
+            print("[SOURCE] Ignored message without http/https URL.", flush=True)
             return
         if is_duplicate(SEEN_IN, cleaned):
             print("[SOURCE] Skipped duplicate deal.", flush=True)
@@ -113,17 +135,18 @@ async def main():
             PENDING_PHOTOS.append((time.time(), event.message))
 
         try:
-            await client.send_message(EARNKARO_BOT, cleaned, link_preview=False)
-            print(f"[SOURCE] Sent deal to @{EARNKARO_BOT}", flush=True)
+            await client.send_message(ek_entity, cleaned, link_preview=False)
+            print(f"[SOURCE] Forwarded to @{EARNKARO_BOT}", flush=True)
             await asyncio.sleep(1.5)
         except FloodWaitError as fw:
             print(f"[RATE LIMIT] Sleeping {fw.seconds}s", flush=True)
             await asyncio.sleep(fw.seconds + 1)
         except Exception as e:
-            print(f"[SOURCE] Send error: {e}", flush=True)
+            print(f"[SOURCE ERROR] {e}", flush=True)
 
     async def process_earnkaro_reply(event):
         reply_text = clean_text(event.raw_text or "")
+        print(f"[EARNKARO] Reply received: {reply_text[:80]}...", flush=True)
         if not reply_text or not URL_REGEX.search(reply_text):
             return
         if is_duplicate(SEEN_OUT, reply_text):
@@ -140,21 +163,21 @@ async def main():
 
         try:
             if photo_msg and len(final_post) <= 1024:
-                await client.send_file(DEST_CHANNEL, file=photo_msg.photo, caption=final_post)
+                await client.send_file(dest_entity, file=photo_msg.photo, caption=final_post)
                 print(f"[POSTED] Sent with photo to {DEST_CHANNEL}", flush=True)
             else:
-                await client.send_message(DEST_CHANNEL, final_post, link_preview=False)
+                await client.send_message(dest_entity, final_post, link_preview=False)
                 print(f"[POSTED] Sent text deal to {DEST_CHANNEL}", flush=True)
         except FloodWaitError as fw:
             await asyncio.sleep(fw.seconds + 1)
         except Exception as e:
             print(f"[POST ERROR] {e}", flush=True)
 
-    @client.on(events.NewMessage(from_users=EARNKARO_BOT))
+    @client.on(events.NewMessage(from_users=ek_entity.id))
     async def on_ek_new(event):
         await process_earnkaro_reply(event)
 
-    @client.on(events.MessageEdited(from_users=EARNKARO_BOT))
+    @client.on(events.MessageEdited(from_users=ek_entity.id))
     async def on_ek_edit(event):
         await process_earnkaro_reply(event)
 
