@@ -6,6 +6,7 @@ import sys
 import time
 import traceback
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
@@ -28,6 +29,8 @@ API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 EARNKARO_BOT = os.environ.get("EARNKARO_BOT", "ekconverter1bot").strip().lstrip("@")
 DEDUP_TTL = int(float(os.environ.get("DEDUP_HOURS", "6").strip() or "6") * 3600)
+RAW_SECRET = os.environ.get("WEBHOOK_SECRET", "myaffiliatebot2026").strip()
+WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot2026"
 
 SEEN_KEYS = {}
 
@@ -59,6 +62,8 @@ def clean_text(text: str) -> str:
 
 
 def attach_hidden_links(message, cleaned: str) -> str:
+    if not message:
+        return cleaned
     extra_urls = []
     for ent in getattr(message, "entities", None) or []:
         if isinstance(ent, MessageEntityTextUrl) and ent.url:
@@ -108,31 +113,57 @@ def find_duplicate_key(keys: list):
     return None
 
 
-async def start_health_server(port: int):
-    async def handle_client(reader, writer):
-        try:
-            await reader.read(1024)
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK")
-            await writer.drain()
-        except Exception:
-            pass
-        finally:
-            writer.close()
+async def forward_deal(client, ek_entity, raw_text: str, source_tag: str, message=None) -> str:
+    cleaned = attach_hidden_links(message, clean_text(raw_text or ""))
+    if not cleaned or not URL_REGEX.search(cleaned):
+        print(f"[{source_tag}] Skipped: no deal URL found.", flush=True)
+        return "skipped_no_url"
+    dup_key = find_duplicate_key(extract_dedup_keys(cleaned))
+    if dup_key:
+        print(f"[{source_tag}] Skipped duplicate ({dup_key})", flush=True)
+        return "duplicate_skipped"
+    try:
+        if message and getattr(message, "photo", None) and len(cleaned) <= 1024:
+            await client.send_file(ek_entity, file=message.photo, caption=cleaned)
+        else:
+            await client.send_message(ek_entity, cleaned, link_preview=False)
+        print(f"[{source_tag}] Forwarded to @{EARNKARO_BOT}", flush=True)
+        await asyncio.sleep(1.5)
+        return "forwarded"
+    except FloodWaitError as fw:
+        print(f"[RATE LIMIT] Sleeping {fw.seconds}s", flush=True)
+        await asyncio.sleep(fw.seconds + 1)
+        return "rate_limited"
+    except Exception as e:
+        print(f"[{source_tag} ERROR] {e}", flush=True)
+        return f"error:{e}"
 
-    server = await asyncio.start_server(handle_client, "0.0.0.0", port)
-    print(f"Health server listening on port {port}", flush=True)
-    async with server:
-        await server.serve_forever()
+
+async def extract_webhook_params(request: web.Request):
+    secret = request.query.get("secret", "").strip() or request.headers.get("X-Webhook-Secret", "").strip()
+    text = request.query.get("text", "").strip()
+    if request.method == "POST":
+        if "json" in (request.content_type or ""):
+            try:
+                data = await request.json()
+                if isinstance(data, dict):
+                    secret = secret or str(data.get("secret") or "").strip()
+                    text = text or str(data.get("text") or "").strip()
+            except Exception:
+                pass
+        else:
+            try:
+                data = await request.post()
+                secret = secret or str(data.get("secret") or "").strip()
+                text = text or str(data.get("text") or "").strip()
+            except Exception:
+                pass
+    return secret, text
 
 
 async def main():
     if not API_ID or not API_HASH or not SESSION_STRING:
         print("ERROR: API_ID, API_HASH, or SESSION_STRING missing.", flush=True)
-        sys.exit(1)
-
-    raw_sources = parse_raw_sources(os.environ.get("SOURCE_CHATS", ""))
-    if not raw_sources:
-        print("ERROR: SOURCE_CHATS is empty.", flush=True)
         sys.exit(1)
 
     client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
@@ -146,52 +177,48 @@ async def main():
     ek_entity = await client.get_entity(EARNKARO_BOT)
 
     resolved_sources = []
-    for src in raw_sources:
+    for src in parse_raw_sources(os.environ.get("SOURCE_CHATS", "")):
         try:
             ent = await client.get_entity(src)
         except Exception:
             ent = await client.get_entity(int(f"-100{src}")) if (isinstance(src, int) and src > 0) else None
         if ent:
             resolved_sources.append(ent)
-            print(f"[READY] Watching: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
+            print(f"[READY] Watching Telegram: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
         else:
             print(f"[WARN] Could not resolve {src}", flush=True)
 
-    if not resolved_sources:
-        print("ERROR: No SOURCE_CHATS resolved.", flush=True)
-        sys.exit(1)
+    if resolved_sources:
+        @client.on(events.NewMessage(chats=resolved_sources))
+        async def on_tg_deal(event):
+            chat = await event.get_chat()
+            print(f"[TG EVENT] From {getattr(chat, 'title', event.chat_id)}", flush=True)
+            await forward_deal(client, ek_entity, event.raw_text or "", "TELEGRAM", event.message)
 
-    print(f"Logged in as {me.first_name} ({me.id}) -> @{EARNKARO_BOT} | Dedup window: {DEDUP_TTL // 3600}h", flush=True)
+    async def handle_health(request):
+        return web.Response(text="OK", status=200)
 
-    @client.on(events.NewMessage(chats=resolved_sources))
-    async def on_source_deal(event):
-        chat = await event.get_chat()
-        print(f"[EVENT] From {getattr(chat, 'title', event.chat_id)}", flush=True)
-        cleaned = attach_hidden_links(event.message, clean_text(event.raw_text or ""))
-        if not cleaned or not URL_REGEX.search(cleaned):
-            print("[SKIP] No deal URL found.", flush=True)
-            return
-        dup_key = find_duplicate_key(extract_dedup_keys(cleaned))
-        if dup_key:
-            print(f"[SKIP] Duplicate deal ({dup_key})", flush=True)
-            return
+    async def handle_whatsapp(request):
+        secret, raw_text = await extract_webhook_params(request)
+        if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+            return web.json_response({"ok": False, "error": "Invalid secret"}, status=403)
+        if not raw_text:
+            return web.json_response({"ok": False, "error": "Missing text"}, status=400)
+        status = await forward_deal(client, ek_entity, raw_text, "WHATSAPP")
+        return web.json_response({"ok": True, "status": status}, status=200)
 
-        try:
-            if event.message and event.message.photo and len(cleaned) <= 1024:
-                await client.send_file(ek_entity, file=event.message.photo, caption=cleaned)
-                print(f"[FORWARDED] Photo deal sent to @{EARNKARO_BOT}", flush=True)
-            else:
-                await client.send_message(ek_entity, cleaned, link_preview=False)
-                print(f"[FORWARDED] Text deal sent to @{EARNKARO_BOT}", flush=True)
-            await asyncio.sleep(1.5)
-        except FloodWaitError as fw:
-            print(f"[RATE LIMIT] Sleeping {fw.seconds}s", flush=True)
-            await asyncio.sleep(fw.seconds + 1)
-        except Exception as e:
-            print(f"[ERROR] Forward failed: {e}", flush=True)
+    app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/health", handle_health)
+    app.router.add_route("*", "/whatsapp", handle_whatsapp)
 
     port = int(os.environ.get("PORT", "10000"))
-    await asyncio.gather(start_health_server(port), client.run_until_disconnected())
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+
+    print(f"Unified server live on port {port} | {me.first_name} -> @{EARNKARO_BOT} | Dedup: {DEDUP_TTL // 3600}h", flush=True)
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
