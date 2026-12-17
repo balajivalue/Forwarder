@@ -7,8 +7,7 @@ import re
 import sys
 import time
 import traceback
-from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 from aiohttp import web
@@ -17,7 +16,7 @@ from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
 URL_REGEX = re.compile(
-    r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
+    r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
     re.IGNORECASE,
 )
 ASIN_REGEX = re.compile(
@@ -25,26 +24,43 @@ ASIN_REGEX = re.compile(
     re.IGNORECASE,
 )
 FK_ITM_REGEX = re.compile(r"/p/(itm[a-z0-9]+)", re.IGNORECASE)
-MYNTRA_ID_REGEX = re.compile(r"/(\d{5,10})(?:/buy)?/?$", re.IGNORECASE)
+MYNTRA_BUY_REGEX = re.compile(r"/(\d{6,10})/buy(?:/|$)", re.IGNORECASE)
+MYNTRA_PATH_ID_REGEX = re.compile(r"/(?:product/|reviews/|p/)?(\d{6,10})(?:/|$)", re.IGNORECASE)
 AJIO_ID_REGEX = re.compile(r"/p/([a-z0-9_]+)", re.IGNORECASE)
 MEESHO_ID_REGEX = re.compile(r"/p/([a-z0-9]+)", re.IGNORECASE)
 NUMERIC_P_REGEX = re.compile(r"/p/(\d{4,12})(?=[/?#]|$)", re.IGNORECASE)
 
+EMBEDDED_TARGET_REGEX = re.compile(
+    r"https?://(?:www\.|m\.)?(?:myntra\.com|amazon\.in|amzn\.in|flipkart\.com|shopsy\.in|ajio\.com|meesho\.com|nykaa\.com|croma\.com)[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+EMBEDDED_MYNTRA_SCHEME_REGEX = re.compile(
+    r"myntra://[^\s\"'<>]{0,140}?/(\d{6,10})(?=/|\?|&|$)",
+    re.IGNORECASE,
+)
 META_REFRESH_REGEX = re.compile(
     r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\']?[^"\']*?url=([^"\'>\s;]+)',
     re.IGNORECASE,
 )
 JS_REDIRECT_REGEX = re.compile(
-    r'(?:window\.location(?:\.href)?|location\.replace)\s*(?:=|\()\s*["\'](https?://[^"\']+)["\']',
+    r'(?:(?:window\.|document\.)?location(?:\.href|\.replace|\.assign)?)\s*(?:=|\()\s*["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
 
 COMPETITOR_TG_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
 MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
 ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
-KEEP_QUERY_KEYS = {"pid", "id", "sku", "productid", "itemid", "v", "asin"}
-WRAPPER_QUERY_KEYS = ("url", "u", "ulp", "redirect", "target", "r", "dest")
+KEEP_QUERY_KEYS = {"pid", "id", "sku", "productid", "itemid", "v", "asin", "styleid"}
+WRAPPER_QUERY_KEYS = (
+    "dl", "url", "u", "ulp", "redirect", "redirect_url", "redirect_uri",
+    "target", "r", "dest", "destination", "mpre", "link", "go", "to", "next",
+    "af_web_dp", "af_dp", "deep_link_value", "landing",
+)
 STORE_HOSTS = ("amazon.", "flipkart.", "shopsy.", "myntra.", "ajio.", "meesho.", "nykaa.", "croma.")
+SHORTENER_HOSTS = (
+    "myntr.", "linkredirect.", "bitli.", "ekaro.", "fktr.", "fkrt.",
+    "clnk.", "extp.", "spoo.", "wishlink.", "cutt.ly", "bit.ly", "amzn.to",
+)
 STRONG_KEY_PREFIXES = ("asin:", "fkpid:", "fkitm:", "myntra:", "ajio:", "meesho:", "nykaa:", "croma:")
 EMPTY_PROMO_REGEX = re.compile(
     r"(?im)^[\s👉👇🔗📢✅🔥💥•\-|:;]*"
@@ -61,13 +77,27 @@ DEDUP_TTL = int(float(os.environ.get("DEDUP_HOURS", "24").strip() or "24") * 360
 RAW_SECRET = os.environ.get("WEBHOOK_SECRET", "myaffiliatebot2026").strip()
 WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot2026"
 
-HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Linux; Android 13; Mobile) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-}
+HEADER_POOL = (
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-IN,en;q=0.9",
+    },
+    {
+        "User-Agent": "TelegramBot (like TwitterBot)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; Mobile) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    },
+)
 
 DEDUP_LOCK = asyncio.Lock()
 SEEN_KEYS = {}
@@ -128,32 +158,52 @@ def clean_matched_url(raw_url: str) -> str:
     return u if u.lower().startswith(("http://", "https://")) else f"https://{u}"
 
 
+def safe_multi_unquote(val: str) -> str:
+    cur = val.strip()
+    for _ in range(3):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def canonical_key_from_url(url: str, skip_generic: bool = False) -> str:
+    if not url:
+        return ""
+    if url.lower().startswith("myntra://"):
+        sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(url)
+        if sm:
+            return f"myntra:{sm.group(1)}"
     parsed = urlparse(url)
     host = parsed.netloc.lower().removeprefix("www.").removeprefix("m.")
     if not host:
         return ""
-    qs = parse_qs(parsed.query)
+    qs_low = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
 
     asin_match = ASIN_REGEX.search(url)
     if asin_match:
         return f"asin:{asin_match.group(1).upper()}"
-    if "amazon." in host and "asin" in qs and qs["asin"]:
-        candidate = qs["asin"][0].strip().upper()
+    if "amazon." in host and "asin" in qs_low and qs_low["asin"]:
+        candidate = qs_low["asin"][0].strip().upper()
         if re.fullmatch(r"[A-Z0-9]{10}", candidate):
             return f"asin:{candidate}"
 
     if "flipkart." in host or "shopsy." in host:
-        if "pid" in qs and qs["pid"]:
-            return f"fkpid:{qs['pid'][0].strip().upper()}"
+        if "pid" in qs_low and qs_low["pid"]:
+            return f"fkpid:{qs_low['pid'][0].strip().upper()}"
         itm = FK_ITM_REGEX.search(parsed.path)
         if itm:
             return f"fkitm:{itm.group(1).lower()}"
 
     if "myntra." in host:
-        mid = MYNTRA_ID_REGEX.search(parsed.path)
+        mid = MYNTRA_BUY_REGEX.search(parsed.path) or MYNTRA_PATH_ID_REGEX.search(parsed.path)
         if mid:
             return f"myntra:{mid.group(1)}"
+        for qk in ("styleid", "productid", "id", "sku"):
+            vals = qs_low.get(qk)
+            if vals and re.fullmatch(r"\d{6,10}", vals[0].strip()):
+                return f"myntra:{vals[0].strip()}"
 
     if "ajio." in host:
         aid = AJIO_ID_REGEX.search(parsed.path)
@@ -177,7 +227,7 @@ def canonical_key_from_url(url: str, skip_generic: bool = False) -> str:
 
     path = parsed.path.rstrip("/")
     kept_qs = urlencode(
-        sorted((k.lower(), v[0]) for k, v in qs.items() if k.lower() in KEEP_QUERY_KEYS and v)
+        sorted((k, v[0]) for k, v in qs_low.items() if k in KEEP_QUERY_KEYS and v)
     )
     if skip_generic and not path and not kept_qs:
         return ""
@@ -191,16 +241,34 @@ def is_strong_key(key: str) -> bool:
 def unwrap_query_redirect(url: str):
     parsed = urlparse(url)
     host = parsed.netloc.lower().removeprefix("www.")
-    qs = parse_qs(parsed.query)
+    qs_low = {k.lower(): v for k, v in parse_qs(parsed.query).items()}
     for k in WRAPPER_QUERY_KEYS:
-        vals = qs.get(k)
+        vals = qs_low.get(k)
         if not vals:
             continue
-        candidate = vals[0].strip()
+        candidate = safe_multi_unquote(vals[0])
         if candidate.lower().startswith(("http://", "https://")):
             cand_host = urlparse(candidate).netloc.lower().removeprefix("www.")
             if cand_host and cand_host != host:
                 return candidate
+        if candidate.lower().startswith("myntra://"):
+            sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(candidate)
+            if sm:
+                return f"https://www.myntra.com/{sm.group(1)}/buy"
+    return None
+
+
+def find_embedded_strong_url(body: str):
+    cleaned_body = html.unescape(body.replace(r"\/", "/"))
+    for text_variant in (cleaned_body, safe_multi_unquote(cleaned_body)):
+        for m in EMBEDDED_TARGET_REGEX.finditer(text_variant):
+            cand = m.group(0).rstrip(".,;:!?)\"'>]")
+            k = canonical_key_from_url(cand, skip_generic=True)
+            if is_strong_key(k):
+                return cand
+        sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(text_variant)
+        if sm:
+            return f"https://www.myntra.com/{sm.group(1)}/buy"
     return None
 
 
@@ -212,9 +280,12 @@ async def expand_url(http_session: aiohttp.ClientSession, start_url: str) -> str
 
     current = start_url
     visited = set()
+    deadline = time.monotonic() + 15.0
+    last_status = None
+    header_idx = 0
 
-    for _ in range(6):
-        if current in visited:
+    for _ in range(12):
+        if time.monotonic() >= deadline or current in visited:
             break
         visited.add(current)
 
@@ -226,40 +297,81 @@ async def expand_url(http_session: aiohttp.ClientSession, start_url: str) -> str
             current = unwrapped
             continue
 
+        if current.lower().startswith("myntra://"):
+            sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(current)
+            if sm:
+                current = f"https://www.myntra.com/{sm.group(1)}/buy"
+            break
+
+        headers = HEADER_POOL[header_idx % len(HEADER_POOL)]
         try:
             async with http_session.get(
-                current, allow_redirects=False, headers=HTTP_HEADERS
+                current, allow_redirects=False, headers=headers
             ) as resp:
+                last_status = resp.status
                 if resp.status in (301, 302, 303, 307, 308):
-                    loc = resp.headers.get("Location")
+                    loc = (resp.headers.get("Location") or "").strip()
                     if not loc:
                         break
-                    current = urljoin(current, loc.strip())
+                    if loc.lower().startswith("intent://"):
+                        fb = re.search(r"S\.browser_fallback_url=([^;]+)", loc)
+                        if fb:
+                            loc = safe_multi_unquote(fb.group(1))
+                        else:
+                            loc = "https://" + loc[len("intent://"):].split("#", 1)[0]
+                    elif loc.lower().startswith("myntra://"):
+                        sm = EMBEDDED_MYNTRA_SCHEME_REGEX.search(loc)
+                        if sm:
+                            current = f"https://www.myntra.com/{sm.group(1)}/buy"
+                        break
+                    current = urljoin(current, loc)
+                    continue
+
+                if resp.status in (403, 406, 429) and header_idx + 1 < len(HEADER_POOL):
+                    header_idx += 1
+                    visited.discard(current)
                     continue
 
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 host = urlparse(current).netloc.lower()
                 if (
                     resp.status == 200
-                    and "text/html" in ctype
+                    and ("text/html" in ctype or "text/plain" in ctype or not ctype)
                     and not any(s in host for s in STORE_HOSTS)
                 ):
-                    chunk = await resp.content.read(16384)
-                    body = html.unescape(chunk.decode("utf-8", errors="ignore"))
-                    m = META_REFRESH_REGEX.search(body) or JS_REDIRECT_REGEX.search(body)
+                    chunk = await resp.content.read(65536)
+                    body = chunk.decode("utf-8", errors="ignore")
+
+                    embedded = find_embedded_strong_url(body)
+                    if embedded:
+                        current = embedded
+                        break
+
+                    unesc = html.unescape(body.replace(r"\/", "/"))
+                    m = META_REFRESH_REGEX.search(unesc) or JS_REDIRECT_REGEX.search(unesc)
                     if m:
-                        next_url = urljoin(current, m.group(1).strip())
-                        if next_url not in visited:
-                            current = next_url
-                            continue
+                        target = m.group(1).strip()
+                        if not target.lower().startswith(("javascript:", "mailto:", "about:", "#")):
+                            next_url = urljoin(current, target)
+                            if next_url not in visited:
+                                current = next_url
+                                continue
                 break
-        except Exception:
+        except Exception as e:
+            last_status = type(e).__name__
             break
 
-    if len(EXPAND_CACHE) > 2000:
-        for k in list(EXPAND_CACHE.keys())[:500]:
-            EXPAND_CACHE.pop(k, None)
-    EXPAND_CACHE[start_url] = (current, now)
+    final_key = canonical_key_from_url(current, skip_generic=True)
+    if is_strong_key(final_key):
+        if len(EXPAND_CACHE) > 2000:
+            for k in list(EXPAND_CACHE.keys())[:500]:
+                EXPAND_CACHE.pop(k, None)
+        EXPAND_CACHE[start_url] = (current, now)
+    elif any(s in start_url.lower() for s in SHORTENER_HOSTS):
+        print(
+            f"[EXPAND WARN] {start_url} -> {current} (status={last_status}, key={final_key})",
+            flush=True,
+        )
     return current
 
 
@@ -495,7 +607,7 @@ async def main():
     await client.get_dialogs()
     ek_entity = await client.get_entity(EARNKARO_BOT)
 
-    timeout = aiohttp.ClientTimeout(total=8, connect=4)
+    timeout = aiohttp.ClientTimeout(total=6, connect=3)
     connector = aiohttp.TCPConnector(limit=10)
     http_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
 
@@ -529,17 +641,24 @@ async def main():
 
         resolved_sources = []
         for src in parse_raw_sources(os.environ.get("SOURCE_CHATS", "")):
+            ent = None
+            last_err = None
             try:
                 ent = await client.get_entity(src)
-            except Exception:
-                ent = await client.get_entity(int(f"-100{src}")) if (isinstance(src, int) and src > 0) else None
+            except Exception as e:
+                last_err = e
+                if isinstance(src, int) and src > 0:
+                    try:
+                        ent = await client.get_entity(int(f"-100{src}"))
+                    except Exception as e2:
+                        last_err = e2
             if ent:
                 resolved_sources.append(ent)
                 latest = await client.get_messages(ent, limit=1)
                 LAST_MSG_IDS[ent.id] = latest[0].id if latest else 0
                 print(f"[READY] Watching: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
             else:
-                print(f"[WARN] Could not resolve {src}", flush=True)
+                print(f"[WARN] Could not resolve {src}: {last_err}", flush=True)
 
         if resolved_sources:
             @client.on(events.NewMessage(chats=resolved_sources))
