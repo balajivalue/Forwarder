@@ -48,7 +48,8 @@ JS_REDIRECT_REGEX = re.compile(
 )
 
 COMPETITOR_TG_REGEX = re.compile(r"https?://(?:www\.)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
-MENTION_REGEX = re.compile(r"(?<!\w)@([A-Za-z0-9_]{3,})")
+MENTION_REGEX = re.compile(r"(?<!\w)@(?!(?:rs|inr)\d+\b)([A-Za-z][A-Za-z0-9_]{3,})", re.IGNORECASE)
+
 ALLOWED_HANDLES = {"balajivaluezone", "shreebalaji1"}
 KEEP_QUERY_KEYS = {"pid", "id", "sku", "productid", "itemid", "v", "asin", "styleid"}
 WRAPPER_QUERY_KEYS = (
