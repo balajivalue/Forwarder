@@ -7,16 +7,17 @@ import re
 import sys
 import time
 import traceback
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
+from yarl import URL as YarlURL
 
 URL_REGEX = re.compile(
-    r"(?:https?://|www\.|(?:amzn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
+    r"(?:https?://|www\.|(?:amzn|amazn|fktr|fkrt|myntr|myntra|ajiio|bitli|spoo|ekaro|extp|clnk|wishlink|cutt|bit)\.[a-z]{2,}/)\S+",
     re.IGNORECASE,
 )
 ASIN_REGEX = re.compile(
@@ -62,6 +63,10 @@ SHORTENER_HOSTS = (
     "myntr.", "linkredirect.", "bitli.", "ekaro.", "fktr.", "fkrt.",
     "clnk.", "extp.", "spoo.", "wishlink.", "cutt.ly", "bit.ly", "amzn.to",
 )
+WA_SKIP_DOMAINS = (
+    "t.me", "telegram.me", "wa.me", "whatsapp.com", "youtube.com", "youtu.be",
+    "instagram.com", "facebook.com", "fb.com", "x.com", "twitter.com",
+)
 STRONG_KEY_PREFIXES = ("asin:", "fkpid:", "fkitm:", "myntra:", "ajio:", "meesho:", "nykaa:", "croma:")
 EMPTY_PROMO_REGEX = re.compile(
     r"(?im)^[\s👉👇🔗📢✅🔥💥•\-|:;]*"
@@ -73,10 +78,20 @@ API_ID = int(os.environ.get("API_ID", "0").strip() or "0")
 API_HASH = os.environ.get("API_HASH", "").strip()
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
 EARNKARO_BOT = os.environ.get("EARNKARO_BOT", "ekconverter1bot").strip().lstrip("@")
-TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "balajivaluezone").strip().lstrip("@")
+RAW_TARGET_CHANNEL = os.environ.get("TARGET_CHANNEL", "balajivaluezone").strip()
 DEDUP_TTL = int(float(os.environ.get("DEDUP_HOURS", "24").strip() or "24") * 3600)
 RAW_SECRET = os.environ.get("WEBHOOK_SECRET", "myaffiliatebot2026").strip()
 WEBHOOK_SECRET = re.sub(r"[^A-Za-z0-9_-]", "", RAW_SECRET) or "myaffiliatebot2026"
+
+# MacroDroid outbound webhook (converted deals from TARGET_CHANNEL -> WhatsApp Channel)
+_raw_macro_url = os.environ.get("MACRODROID_WEBHOOK_URL", "").strip().strip('"').strip("'")
+MACRODROID_WEBHOOK_URL = _raw_macro_url.split("?", 1)[0].strip() if _raw_macro_url else ""
+WA_MIN_GAP_SECONDS = max(5, int(float(os.environ.get("WA_MIN_GAP_SECONDS", "15").strip() or "15")))
+WA_POLL_SECONDS = max(10, int(float(os.environ.get("WA_POLL_SECONDS", "20").strip() or "20")))
+WA_DEDUP_SECONDS = int(float(os.environ.get("WA_DEDUP_MINUTES", "30").strip() or "30") * 60)
+WA_MAX_CHARS = max(250, int(os.environ.get("WA_MAX_CHARS", "1200").strip() or "1200"))
+WA_FOOTER = os.environ.get("WA_FOOTER", "").strip()
+WA_PARAM_NAME = os.environ.get("WA_PARAM_NAME", "text").strip() or "text"
 
 HEADER_POOL = (
     {
@@ -107,6 +122,27 @@ INFLIGHT_POSTS = set()
 EXPAND_CACHE = {}
 LAST_MSG_IDS = {}
 
+# WhatsApp outbound state (strictly converted posts from TARGET_CHANNEL)
+WA_LOCK = asyncio.Lock()
+WA_SENT_MSG_IDS = {}
+WA_SENT_HASHES = {}
+WA_LAST_MSG_ID = 0
+WA_LAST_SEND_TS = 0.0
+WA_QUEUE = None
+
+
+def parse_target_channel(raw: str):
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if val.lstrip("-").isdigit():
+        return int(val)
+    val = re.sub(r"^(https?://)?(www\.)?t\.me/", "", val, flags=re.IGNORECASE).strip("/")
+    return val.lstrip("@")
+
+
+TARGET_CHANNEL = parse_target_channel(RAW_TARGET_CHANNEL)
+
 
 def parse_raw_sources(raw: str):
     items = []
@@ -122,9 +158,26 @@ def parse_raw_sources(raw: str):
     return items
 
 
+def host_matches(host: str, domains) -> bool:
+    h = host.lower().strip(".")
+    return any(h == d or h.endswith("." + d) for d in domains)
+
+
 def is_competitor_tg(url: str) -> bool:
     low = url.lower()
     return ("t.me/" in low or "telegram.me/" in low) and "balajivaluezone" not in low
+
+
+def is_wa_deal_url(url: str) -> bool:
+    normalized = clean_matched_url(url)
+    host = urlparse(normalized).netloc.lower()
+    if not host:
+        return False
+    return not host_matches(host, WA_SKIP_DOMAINS)
+
+
+def has_wa_deal_url(text: str) -> bool:
+    return any(is_wa_deal_url(m) for m in URL_REGEX.findall(text or ""))
 
 
 def clean_text(text: str) -> str:
@@ -152,6 +205,105 @@ def attach_hidden_links(message, cleaned: str) -> str:
         if not is_competitor_tg(u) and u not in cleaned:
             cleaned = f"{cleaned}\n{u}".strip()
     return cleaned
+
+
+def expand_entities_to_plain_urls(text: str, entities) -> str:
+    """Inline hidden Telegram text hyperlinks (MessageEntityTextUrl) using UTF-16 offsets."""
+    if not text or not entities:
+        return text or ""
+    raw_u16 = text.encode("utf-16-le")
+    total_units = len(raw_u16) // 2
+    replacements = []
+    for ent in entities:
+        url = getattr(ent, "url", None)
+        if not isinstance(url, str) or not url.strip():
+            continue
+        url = url.strip()
+        if is_competitor_tg(url):
+            continue
+        offset = getattr(ent, "offset", None)
+        length = getattr(ent, "length", None)
+        if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
+            continue
+        start = max(0, min(offset, total_units))
+        end = max(start, min(offset + length, total_units))
+        anchor = raw_u16[start * 2:end * 2].decode("utf-16-le", errors="ignore")
+        if anchor.strip().rstrip("/") == url.rstrip("/"):
+            continue
+        if url in anchor:
+            continue
+        replacement = f"{anchor.strip()}: {url}" if anchor.strip() else url
+        replacements.append((start, end, replacement))
+
+    if not replacements:
+        return text
+
+    # Apply from end to start so earlier UTF-16 offsets stay valid
+    buf = bytearray(raw_u16)
+    seen_spans = set()
+    for start, end, rep in sorted(replacements, key=lambda x: (x[0], x[1]), reverse=True):
+        if (start, end) in seen_spans:
+            continue
+        seen_spans.add((start, end))
+        buf[start * 2:end * 2] = rep.encode("utf-16-le")
+    return buf.decode("utf-16-le", errors="ignore")
+
+
+def truncate_for_webhook(text: str, max_chars: int = WA_MAX_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    deal_urls = []
+    for raw in URL_REGEX.findall(text):
+        u = clean_matched_url(raw)
+        if is_wa_deal_url(u) and u not in deal_urls:
+            deal_urls.append(u)
+    tail = ("\n\n" + "\n".join(deal_urls[:2])) if deal_urls else ""
+    budget = max(120, max_chars - len(tail) - 4)
+    head = text[:budget].rsplit("\n", 1)[0].strip() or text[:budget].rstrip()
+    # Avoid duplicating links already visible inside head
+    missing_urls = [u for u in deal_urls[:2] if u not in head]
+    if missing_urls:
+        return f"{head}...\n\n" + "\n".join(missing_urls)
+    return f"{head}..."
+
+
+def build_wa_text(message) -> str:
+    """Convert a posted Telegram deal message into clean plain text with visible URLs for WhatsApp."""
+    if not message:
+        return ""
+    raw = getattr(message, "raw_text", None) or getattr(message, "message", None) or ""
+    entities = getattr(message, "entities", None) or []
+    expanded = expand_entities_to_plain_urls(raw, entities)
+
+    # Include any URL inline buttons (reaction vote buttons have no .url and are ignored)
+    markup = getattr(message, "reply_markup", None)
+    for row in getattr(markup, "rows", None) or []:
+        for btn in getattr(row, "buttons", None) or []:
+            btn_url = getattr(btn, "url", None)
+            if isinstance(btn_url, str) and btn_url.strip():
+                u = btn_url.strip()
+                if not is_competitor_tg(u) and u not in expanded:
+                    label = (getattr(btn, "text", None) or "").strip()
+                    expanded = f"{expanded}\n{label}: {u}".strip() if label else f"{expanded}\n{u}".strip()
+
+    cleaned = clean_text(expanded)
+    if not cleaned or not has_wa_deal_url(cleaned):
+        return ""
+
+    if WA_FOOTER and WA_FOOTER.lower() not in cleaned.lower():
+        cleaned = f"{cleaned}\n\n{WA_FOOTER}".strip()
+
+    return truncate_for_webhook(cleaned, WA_MAX_CHARS)
+
+
+def build_macrodroid_url(base_url: str, text: str) -> str:
+    """Encode query param with %20 (RFC 3986) rather than '+' so MacroDroid decodes spaces cleanly."""
+    clean_base = (base_url or "").strip().strip('"').strip("'").split("?", 1)[0].strip()
+    if not clean_base.lower().startswith(("http://", "https://")):
+        return ""
+    encoded_val = quote(text, safe="")
+    encoded_key = quote(WA_PARAM_NAME, safe="")
+    return f"{clean_base}?{encoded_key}={encoded_val}"
 
 
 def clean_matched_url(raw_url: str) -> str:
@@ -411,6 +563,13 @@ def prune_expired(now: float):
     for k in [k for k, val in EXPAND_CACHE.items() if val[1] < cutoff]:
         EXPAND_CACHE.pop(k, None)
 
+    wa_cutoff = now - WA_DEDUP_SECONDS
+    for k in [k for k, ts in WA_SENT_HASHES.items() if ts < wa_cutoff]:
+        WA_SENT_HASHES.pop(k, None)
+    id_cutoff = now - DEDUP_TTL
+    for k in [k for k, ts in WA_SENT_MSG_IDS.items() if ts < id_cutoff]:
+        WA_SENT_MSG_IDS.pop(k, None)
+
 
 def get_post_key(message, chat_id_override=None):
     if not message:
@@ -427,16 +586,106 @@ def get_post_key(message, chat_id_override=None):
     return (raw_id, msg_id)
 
 
-async def warmup_seen_keys(client, http_session, ek_entity):
+async def send_macrodroid_webhook(http_session: aiohttp.ClientSession, wa_text: str, tag: str = "WA OUT"):
+    full_url = build_macrodroid_url(MACRODROID_WEBHOOK_URL, wa_text)
+    if not full_url:
+        return False, "macrodroid_url_missing_or_invalid"
+    try:
+        req_timeout = aiohttp.ClientTimeout(total=15, connect=5)
+        async with http_session.get(YarlURL(full_url, encoded=True), timeout=req_timeout) as resp:
+            body = (await resp.text())[:160].replace("\n", " ")
+            if 200 <= resp.status < 300:
+                print(f"[{tag}] Sent to MacroDroid (HTTP {resp.status}, len={len(wa_text)})", flush=True)
+                return True, f"http_200:{body}"
+            print(f"[{tag} ERROR] MacroDroid HTTP {resp.status}: {body}", flush=True)
+            return False, f"http_{resp.status}:{body}"
+    except Exception as e:
+        print(f"[{tag} ERROR] {type(e).__name__}: {e}", flush=True)
+        return False, f"error:{type(e).__name__}:{e}"
+
+
+async def enqueue_converted_post_for_wa(message, source_label: str = "WA QUEUE"):
+    """Queue a newly published deal post from TARGET_CHANNEL for MacroDroid -> WhatsApp Channel."""
+    global WA_LAST_MSG_ID
+    if not MACRODROID_WEBHOOK_URL or WA_QUEUE is None or not message:
+        return "disabled"
+
+    msg_id = getattr(message, "id", None)
+    if msg_id is None:
+        return "no_msg_id"
+
+    WA_LAST_MSG_ID = max(WA_LAST_MSG_ID, msg_id)
+    wa_text = build_wa_text(message)
+    if not wa_text:
+        print(f"[{source_label}] Skipped post {msg_id}: no deal URL (announcement/media-only).", flush=True)
+        return "skipped_non_deal"
+
+    digest = hashlib.sha256(wa_text.strip().encode("utf-8")).hexdigest()
+    now = time.time()
+    async with WA_LOCK:
+        prune_expired(now)
+        if msg_id in WA_SENT_MSG_IDS:
+            return "duplicate_msg_id"
+        if digest in WA_SENT_HASHES:
+            WA_SENT_MSG_IDS[msg_id] = now
+            print(f"[{source_label}] Skipped duplicate post {msg_id} (same text/link).", flush=True)
+            return "duplicate_content"
+        if WA_QUEUE.full():
+            print(f"[{source_label} WARN] Queue full; skipped post {msg_id}.", flush=True)
+            return "queue_full"
+        WA_SENT_MSG_IDS[msg_id] = now
+        WA_SENT_HASHES[digest] = now
+        WA_LAST_MSG_ID = max(WA_LAST_MSG_ID, msg_id)
+        await WA_QUEUE.put((msg_id, wa_text))
+        print(f"[{source_label}] Queued converted post {msg_id} (len={len(wa_text)}, q={WA_QUEUE.qsize()})", flush=True)
+        return "queued"
+
+
+async def whatsapp_sender_worker(http_session: aiohttp.ClientSession):
+    """Drains WA_QUEUE strictly one post at a time so MacroDroid finishes tapping Send cleanly."""
+    global WA_LAST_SEND_TS
+    while True:
+        msg_id, wa_text = await WA_QUEUE.get()
+        try:
+            elapsed = time.monotonic() - WA_LAST_SEND_TS
+            if WA_LAST_SEND_TS > 0 and elapsed < WA_MIN_GAP_SECONDS:
+                wait_for = WA_MIN_GAP_SECONDS - elapsed
+                print(f"[WA OUT] Waiting {wait_for:.1f}s cooldown before post {msg_id}", flush=True)
+                await asyncio.sleep(wait_for)
+            ok, _ = await send_macrodroid_webhook(http_session, wa_text, tag=f"WA OUT #{msg_id}")
+            WA_LAST_SEND_TS = time.monotonic()
+            if not ok:
+                # Keep WA_SENT_MSG_IDS marked so we don't spam-retry a broken webhook infinitely
+                print(f"[WA OUT #{msg_id}] Failed; check MACRODROID_WEBHOOK_URL or spare phone.", flush=True)
+        except Exception as e:
+            print(f"[WA WORKER ERROR] {e}", flush=True)
+        finally:
+            WA_QUEUE.task_done()
+
+
+async def poll_target_channel_for_wa(client, target_entity):
+    """Backup poller in case Telethon delays push updates for new posts in TARGET_CHANNEL."""
+    global WA_LAST_MSG_ID
+    while True:
+        await asyncio.sleep(WA_POLL_SECONDS)
+        try:
+            msgs = await client.get_messages(target_entity, limit=8)
+            for msg in reversed(msgs or []):
+                if msg.id > WA_LAST_MSG_ID:
+                    WA_LAST_MSG_ID = msg.id
+                    await enqueue_converted_post_for_wa(msg, source_label="BVZ POLL")
+        except FloodWaitError as fw:
+            await asyncio.sleep(fw.seconds + 1)
+        except Exception as e:
+            print(f"[BVZ POLL WARN] {e}", flush=True)
+
+
+async def warmup_seen_keys(client, http_session, ek_entity, target_entity=None):
     cutoff_ts = time.time() - DEDUP_TTL
     sem = asyncio.Semaphore(5)
     targets = [(ek_entity, True, f"@{EARNKARO_BOT}")]
-    if TARGET_CHANNEL:
-        try:
-            tgt_ent = await client.get_entity(TARGET_CHANNEL)
-            targets.append((tgt_ent, False, f"@{TARGET_CHANNEL}"))
-        except Exception as e:
-            print(f"[WARMUP WARN] Could not inspect @{TARGET_CHANNEL}: {e}", flush=True)
+    if target_entity is not None:
+        targets.append((target_entity, False, f"@{getattr(target_entity, 'username', None) or TARGET_CHANNEL}"))
 
     async def process_msg(msg):
         async with sem:
@@ -594,6 +843,7 @@ async def poll_channels(client, http_session, ek_entity, resolved_sources):
 
 
 async def main():
+    global WA_LAST_MSG_ID, WA_QUEUE
     if not API_ID or not API_HASH or not SESSION_STRING:
         print("ERROR: API_ID, API_HASH, or SESSION_STRING missing.", flush=True)
         sys.exit(1)
@@ -608,9 +858,18 @@ async def main():
     await client.get_dialogs()
     ek_entity = await client.get_entity(EARNKARO_BOT)
 
+    target_entity = None
+    if TARGET_CHANNEL:
+        try:
+            target_entity = await client.get_entity(TARGET_CHANNEL)
+        except Exception as e:
+            print(f"[WARN] Could not resolve TARGET_CHANNEL ({TARGET_CHANNEL}): {e}", flush=True)
+    target_raw_id = utils.resolve_id(target_entity.id)[0] if target_entity else None
+
     timeout = aiohttp.ClientTimeout(total=6, connect=3)
     connector = aiohttp.TCPConnector(limit=10)
     http_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+    WA_QUEUE = asyncio.Queue(maxsize=50)
 
     runner = None
     try:
@@ -628,18 +887,56 @@ async def main():
             status = await forward_deal(client, http_session, ek_entity, raw_text, "WHATSAPP")
             return web.json_response({"ok": True, "status": status}, status=200)
 
+        async def handle_test_wa(request):
+            secret, custom_text = await extract_webhook_params(request)
+            if WEBHOOK_SECRET and secret != WEBHOOK_SECRET:
+                return web.json_response({"ok": False, "error": "Invalid secret"}, status=403)
+            if not MACRODROID_WEBHOOK_URL:
+                return web.json_response(
+                    {"ok": False, "error": "MACRODROID_WEBHOOK_URL is not set in Render."},
+                    status=400,
+                )
+            test_msg = custom_text or "Test deal from Balaji Value Zone (Render -> MacroDroid) https://t.me/balajivaluezone"
+            ok, detail = await send_macrodroid_webhook(http_session, test_msg, tag="TEST WA")
+            return web.json_response({"ok": ok, "detail": detail}, status=200 if ok else 502)
+
         app = web.Application()
         app.router.add_get("/", handle_health)
         app.router.add_get("/health", handle_health)
         app.router.add_route("*", "/whatsapp", handle_whatsapp)
+        app.router.add_route("*", "/test-wa", handle_test_wa)
 
         port = int(os.environ.get("PORT", "10000"))
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", port).start()
 
-        await warmup_seen_keys(client, http_session, ek_entity)
+        await warmup_seen_keys(client, http_session, ek_entity, target_entity=target_entity)
 
+        # Watch TARGET_CHANNEL (@balajivaluezone) strictly for NEW converted posts -> WhatsApp Channel
+        if target_entity and MACRODROID_WEBHOOK_URL:
+            latest_tgt = await client.get_messages(target_entity, limit=1)
+            WA_LAST_MSG_ID = latest_tgt[0].id if latest_tgt else 0
+            print(
+                f"[WA WATCH] Watching {getattr(target_entity, 'title', TARGET_CHANNEL)} ({target_entity.id}) "
+                f"from msg>{WA_LAST_MSG_ID} -> MacroDroid (gap={WA_MIN_GAP_SECONDS}s)",
+                flush=True,
+            )
+
+            @client.on(events.NewMessage(chats=[target_entity]))
+            async def on_target_post(event):
+                if not event.message:
+                    return
+                await enqueue_converted_post_for_wa(event.message, source_label="BVZ EVENT")
+
+            asyncio.create_task(whatsapp_sender_worker(http_session))
+            asyncio.create_task(poll_target_channel_for_wa(client, target_entity))
+        elif not MACRODROID_WEBHOOK_URL:
+            print("[WA WATCH] Disabled (MACRODROID_WEBHOOK_URL not set).", flush=True)
+        else:
+            print("[WA WATCH] Disabled (TARGET_CHANNEL could not be resolved).", flush=True)
+
+        # Watch SOURCE_CHATS -> EarnKaro bot (raw -> converter)
         resolved_sources = []
         for src in parse_raw_sources(os.environ.get("SOURCE_CHATS", "")):
             ent = None
@@ -654,10 +951,13 @@ async def main():
                     except Exception as e2:
                         last_err = e2
             if ent:
+                if target_raw_id and utils.resolve_id(ent.id)[0] == target_raw_id:
+                    print(f"[SKIP] Refusing to watch TARGET_CHANNEL as a source ({src}).", flush=True)
+                    continue
                 resolved_sources.append(ent)
                 latest = await client.get_messages(ent, limit=1)
                 LAST_MSG_IDS[ent.id] = latest[0].id if latest else 0
-                print(f"[READY] Watching: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
+                print(f"[READY] Watching source: {getattr(ent, 'title', src)} ({ent.id})", flush=True)
             else:
                 print(f"[WARN] Could not resolve {src}: {last_err}", flush=True)
 
@@ -667,6 +967,8 @@ async def main():
             async def on_tg_deal(event):
                 if event.chat_id and event.message:
                     raw_id, _ = utils.resolve_id(event.chat_id)
+                    if target_raw_id and raw_id == target_raw_id:
+                        return
                     LAST_MSG_IDS[raw_id] = max(LAST_MSG_IDS.get(raw_id, 0), event.message.id)
                 chat = await event.get_chat()
                 print(f"[TG EVENT] From {getattr(chat, 'title', event.chat_id)}", flush=True)
@@ -682,9 +984,10 @@ async def main():
 
             asyncio.create_task(poll_channels(client, http_session, ek_entity, resolved_sources))
 
+        wa_state = "ON" if (target_entity and MACRODROID_WEBHOOK_URL) else "OFF"
         print(
             f"Unified server live on port {port} | {me.first_name} -> @{EARNKARO_BOT} "
-            f"| Dedup: {DEDUP_TTL // 3600}h | Warmed keys: {len(SEEN_KEYS)}",
+            f"| BVZ->WA: {wa_state} | Dedup: {DEDUP_TTL // 3600}h | Warmed keys: {len(SEEN_KEYS)}",
             flush=True,
         )
         await client.run_until_disconnected()
